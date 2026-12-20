@@ -1,34 +1,28 @@
-from ...utils import *
-from .utils import *
+import mmap
+import re
+import struct
+import subprocess
 import tempfile
-from elftools.elf.elffile import ELFFile
-import shlex
+from pathlib import Path
 
 import gdb
+from elftools.elf.elffile import ELFFile
+
+from ...utils import err, info, warn
+from .utils import which
 
 
 class SymbolMapper:
-    """
-    A binary search dict implementation for ranges. Symbols will map for a range and we need to
-    be able to lookup addresses in the middle of the range fast
-    """
+    """Load symbols in temporary ELF objects and track their GDB mappings."""
 
-    __slots__ = (
-        'text_base_addr',
-        '_elf_cache',
-        '_objcopy',
-        '_gcc',
-        '_last_sym_files',
-        '_sym_file_ctr'
-    )
+    __slots__ = ('text_base_addr', '_elf_cache', '_objcopy', '_gcc', '_last_sym_files')
 
     def __init__(self):
         self.text_base_addr = None
-        self._elf_cache = {}
+        self._elf_cache = None
         self._objcopy = None
         self._gcc = None
         self._last_sym_files = set()
-        self._sym_file_ctr = 0
 
 
     #
@@ -61,58 +55,50 @@ class SymbolMapper:
             err("Base address of the binary has not been discovered yet, please run the binary and try again.")
             return False
 
-        # info("{:d} symbols will be added".format(len(sym_info_list)))
-        self._delete_old_sym_files()
-
-        # add each symbol into a mass symbol commit
-        max_commit_size = 1500
-        supported_types = ["function", "object"]
-
-        objcopy_cmds = []
-        queued_sym_sizes = {}
-        fname = self._construct_small_elf()
-        for i, (name, addr, typ, size) in enumerate(sym_info_list):
-            if typ not in supported_types:
-                warn(f"Skipping symbol {name}, type is not supported: {typ}")
-                continue
-
-            # queue the sym for later use
-            queued_sym_sizes[i % max_commit_size] = size
-
-            # absolute addressing
-            #if addr >= self.text_base_addr:
-            #    addr_str = "{:#x}".format(addr)
-            # relative addressing
-            #else:
-
-            # you always want relative adressing
-            addr_str = ".text:{:#x}".format(addr)
-
-            # clean name
-            name = self._clean_string(name)
-
-            # create a symbol command for the symbol
-            objcopy_cmds.append(
-                '--add-symbol "{name}={addr_str},global,{type_flag}"'.format(
-                    name=name, addr_str=addr_str, type_flag=typ
-                )
-            )
-
-            # batch commit
-            if i > 1 and i % max_commit_size == 0:
-                # add the queued symbols
-                self._add_symbol_file(fname, objcopy_cmds, self.text_base_addr, queued_sym_sizes)
-
-                # re-init queues and elf
-                fname = self._construct_small_elf()
-                objcopy_cmds = []
-                queued_sym_sizes = {}
-
-        # commit remaining symbol commands
-        if objcopy_cmds:
-            self._add_symbol_file(fname, objcopy_cmds, self.text_base_addr, queued_sym_sizes)
-
+        self.clear()
+        # GDB 18 ties a breakpoint to one objfile and its source line to
+        # another if our section covers existing DWARF. Removing that object
+        # then aborts in breakpoint_free_objfile. Keep the text symbols but
+        # don't claim the address range already owned by a source objfile.
+        claim_range = not self._has_source_info()
+        args = []
+        sizes = []
+        text_size = 0
+        try:
+            for name, addr, typ, size in sym_info_list:
+                if typ not in ("function", "object"):
+                    warn(f"Skipping symbol {name}, type is not supported: {typ}")
+                    continue
+                if not name or not name.strip():
+                    continue
+                args.extend(("--add-symbol", f"{self._clean_string(name)}=.text:{addr:#x},global,{typ}"))
+                sizes.append(size)
+                if claim_range:
+                    text_size = max(text_size, addr + (size or 1))
+                if len(sizes) == 1500:
+                    self._add_symbol_file(args, sizes, text_size)
+                    args.clear()
+                    sizes.clear()
+                    text_size = 0
+            if sizes:
+                self._add_symbol_file(args, sizes, text_size)
+        except Exception:
+            self.clear()
+            raise
         return True
+
+    def _has_source_info(self):
+        path = gdb.solib_name(self.text_base_addr) or gdb.current_progspace().filename
+        if not path:
+            return False
+        if any(o.owner and o.owner.filename == path for o in gdb.objfiles()):
+            return True
+        if not Path(path).is_file():
+            return True  # No local copy to inspect (remote debugging).
+        with open(path, 'rb') as stream:
+            obj = ELFFile(stream)
+            return any(obj.get_section_by_name(s) is not None
+                       for s in ('.debug_line', '.zdebug_line', '.gnu_debuglink'))
 
     def check_native_symbol_support(self):
         # validate binutils bins exist
@@ -127,134 +113,52 @@ class SymbolMapper:
 
     @staticmethod
     def _clean_string(string: str):
-        return re.sub(r'[^\w_. -:]', '_', string)
+        return re.sub(r'[^\w_. :\-]', '_', string)
 
-    def _delete_old_sym_files(self):
+    def clear(self):
         for sym_file in self._last_sym_files:
             try:
-                gdb.execute(f"remove-symbol-file {sym_file}")
-            except Exception as e:
+                gdb.execute(f"remove-symbol-file {sym_file}", to_string=True)
+            except gdb.error:
+                # GDB drops the added objects itself when replacing the executable.
                 pass
+        self._last_sym_files.clear()
 
-        self._last_sym_files = set()
-        self._sym_file_ctr = 0
-
-    def _construct_small_elf(self):
-        if self._elf_cache:
-            new_name = self._elf_cache["fname"]+str(self._sym_file_ctr)
-            open(new_name, "wb").write(self._elf_cache["data"])
-            self._sym_file_ctr += 1
-            self._last_sym_files.add(new_name)
-            return new_name
-
-        # compile a small elf for symbol loading
-        fd, fname = tempfile.mkstemp(dir="/tmp", suffix=".c")
-        os.fdopen(fd, "w").write("int main() {}")
-        # os.system(f"{self._gcc} {fname} -no-pie -o {fname}.debug")
-        os.system(f"{self._gcc} {fname} -o {fname}.debug")
-        # destroy the source file
-        os.unlink(f"{fname}")
-
-        # delete unneeded sections from object file
-        os.system(f"{self._objcopy} --only-keep-debug {fname}.debug")
-        os.system(f"{self._objcopy} --strip-all {fname}.debug")
-
-        elf = ELFFile(open(f'{fname}.debug', 'rb'))
-
-        required_sections = [".text", ".interp", ".rela.dyn", ".dynamic", ".bss"]
-        all_sections = [s.name for s in elf.iter_sections()]
-        for s_name in all_sections:
-            # keep some required sections, skip broken ones
-            if not s_name or s_name in required_sections:
-                continue
-
-            os.system(f"{self._objcopy} --remove-section={s_name} {fname}.debug 2>/dev/null")
-
-        # cache the small object file for use
-        self._elf_cache["fname"] = fname + ".debug"
-
-        # add it to known sym files
-        self._last_sym_files.add(self._elf_cache["fname"])
-
-        self._elf_cache["data"] = open(self._elf_cache["fname"], "rb").read()
-        return self._elf_cache["fname"]
-
-    def _force_update_text_size(self, stream, elf, elf_data, new_size):
-        text_sect = elf.get_section_by_name('.text')
-
-        for count in range(elf['e_shnum']):
-            sect_off = elf['e_shoff'] + count * elf['e_shentsize']
-            stream.seek(sect_off)
-            section_header = elf.structs.Elf_Shdr.parse_stream(stream)
-            if section_header['sh_name'] == text_sect['sh_name']:
-                break
-
-        patch = struct.pack("<Q", new_size)
-        elf_data[sect_off+32: sect_off + 32 + len(patch)] = patch
-        return elf_data
-
-    def _force_update_sym_sizes(self, fname, queued_sym_sizes):
-        # use pyelftools to obtain accurate offsets and assign symbol sizes
-
-        stream = open(fname, 'rb')
-        elf_data = bytearray(stream.read())
-        stream.close()
-
-        stream = open(fname, 'rb')
-        elf = ELFFile(stream)
-
-        # patch .text to seem large enough for any function
-        elf_data = self._force_update_text_size(stream, elf, elf_data, 0xFFFFFF)
-
-        # find the symbol table
-        section = elf.get_section_by_name('.symtab')
-        if not section:
-            return
-
-            # locate the location of the symbols size in the symtab
-        tab_offset = section['sh_offset']
-
-        # see if symbols already exist to skip
-        for skip_off, sym in enumerate(section.iter_symbols()):
-            if sym.name:
-                break
+    def _construct_small_elf(self, path):
+        if self._elf_cache is None:
+            subprocess.run([self._gcc, '-x', 'c', '-c', '-', '-o', path],
+                           input=b'int main(void) { return 0; }', check=True)
+            subprocess.run([self._objcopy, '--strip-all', '--only-section=.text', path], check=True)
+            subprocess.run([self._objcopy, '--only-keep-debug', path], check=True)
+            self._elf_cache = path.read_bytes()
         else:
-            # this should never happen
-            skip_off = 1
-        skip_off -= 1
+            path.write_bytes(self._elf_cache)
 
-        # NOTE: 64-bit elf checks are redundant as of now because all debug files
-        # generated are 64-bit regardless of the original binary. Does not seem to
-        # have any big problems as of now. May consider removing it or generating 32-bit
-        # debug binaries if necessary for this code to remain relevant.
-        sym_data_size = 24 if elf.elfclass == 64 else 16
-        sym_size_off = sym_data_size - 8
+    @staticmethod
+    def _force_update_sym_sizes(path, sizes, text_size):
+        with path.open('r+b') as stream, mmap.mmap(stream.fileno(), 0) as data:
+            elf = ELFFile(data)
+            word = struct.Struct(('<' if elf.little_endian else '>') + ('Q' if elf.elfclass == 64 else 'I'))
+            text = elf['e_shoff'] + elf.get_section_index('.text') * elf['e_shentsize']
+            # sh_size follows the two 32-bit fields and three address-sized fields.
+            word.pack_into(data, text + 8 + 3 * word.size, text_size)
 
-        for i, size in queued_sym_sizes.items():
-            # skip sizes of 0
-            if not size:
-                continue
+            table = elf.get_section_by_name('.symtab')
+            # sh_info is the first non-local index. Our stripped template has no globals.
+            first = table['sh_info']
+            if table.num_symbols() - first != len(sizes):
+                raise ValueError('Unexpected number of symbols in objcopy output')
+            size_offset = 16 if elf.elfclass == 64 else 8
+            for index, size in enumerate(sizes, first):
+                if size:
+                    word.pack_into(data, table['sh_offset'] + index * table['sh_entsize'] + size_offset, size)
 
-            # compute offset
-            sym_size_loc = tab_offset + sym_data_size * (i + 1 + skip_off) + sym_size_off
-            pack_str = "<Q" if elf.elfclass == 64 else "<I"
-            # write the new size
-            updated_size = struct.pack(pack_str, size)
-            elf_data[sym_size_loc:sym_size_loc + len(updated_size)] = updated_size
-
-        # write data back to elf
-        open(fname, "wb").write(elf_data)
-
-    def _add_symbol_file(self, fname, cmd_string_arr, text_base, queued_sym_sizes):
-        # add the symbols through copying
-        cmd_string = ' '.join(cmd_string_arr)
-        os.system(f"{self._objcopy} {cmd_string} {fname}")
-
-        # force update the size of each symbol
-        self._force_update_sym_sizes(fname, queued_sym_sizes)
-
-        gdb.execute(f"add-symbol-file {fname} {text_base:#x}", to_string=True)
-
-        os.unlink(fname)
-        return
+    def _add_symbol_file(self, args, sizes, text_size):
+        with tempfile.TemporaryDirectory(dir='/tmp') as tmp:
+            path = Path(tmp) / 'symbols.debug'
+            self._construct_small_elf(path)
+            subprocess.run([self._objcopy, *args, path], check=True)
+            self._force_update_sym_sizes(path, sizes, text_size)
+            gdb.execute(f"add-symbol-file {path} {self.text_base_addr:#x}", to_string=True)
+            self._last_sym_files.add(str(path))
 

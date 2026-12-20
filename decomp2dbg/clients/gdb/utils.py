@@ -12,24 +12,27 @@ from pathlib import Path
 
 from elftools.elf.elffile import ELFFile
 
-from ...utils import gef_pystring, warn, err
+from ...utils import gef_pystring, warn
 
 import gdb
 
-GLOBAL_TMP_DIR = os.path.join(tempfile.gettempdir(), "d2d")
-ARCH = None
+_remote_dir = None
 
 
+def clear_runtime_caches():
+    """Forget target-dependent observations and downloads, even if a PID is reused."""
+    global _remote_dir
+    for func in (identify_arch, is_remote_debug, get_filepath, checksec):
+        func.cache_clear()
+    if _remote_dir is not None:
+        _remote_dir.cleanup()
+        _remote_dir = None
+
+
+@lru_cache()
 def identify_arch():
-    global ARCH
-    if ARCH:
-        return ARCH
-
     with open(get_filepath(), "rb") as fp:
-        elf = ELFFile(fp)
-
-    ARCH = elf.get_machine_arch()
-    return ARCH
+        return ELFFile(fp).get_machine_arch()
 
 
 def get_arch_func_args():
@@ -54,63 +57,55 @@ def get_arch_func_args():
 
 def vmmap_base_addrs():
     addr_maps = {}
-    mappings = gdb.execute("info proc mappings", to_string=True).split("\n")
-    for mapping in mappings:
-        try:
-            addr = int(re.findall(r"0x[0-9a-fA-F]+", mapping)[0], 16)
-            path = re.findall(r"(/.*)", mapping)[0].strip()
-        except IndexError:
-            continue
-
-        # always use the lowest addr
-        if path in addr_maps or path.startswith("["):
-            continue
-
-        if addr and path:
-            addr_maps[path] = addr
-
+    for mapping in gdb.execute("info proc mappings", to_string=True).splitlines():
+        match = re.match(r"\s*(0x[0-9a-fA-F]+)\s+.*?(/.*)", mapping)
+        if match:
+            addr = int(match[1], 16)
+            path = match[2].strip().removesuffix(" (deleted)")
+            addr_maps[path] = min(addr, addr_maps.get(path, addr))
     return addr_maps
 
 
+def _digest(filename):
+    digest = hashlib.sha256()
+    with open(filename, "rb") as fp:
+        while chunk := fp.read(1024 * 1024):
+            digest.update(chunk)
+    return digest.digest()
+
+
 def find_text_segment_base_addr(is_remote=False):
-    with open(get_filepath(), 'rb') as fp:
-        binary_hash = hashlib.md5(fp.read()).hexdigest()
+    mappings = vmmap_base_addrs()
+    filename = gdb.current_progspace().filename
+    if is_remote and filename and filename.startswith(("target:", ".gnu_debugdata for target:")):
+        remote_path = filename.split("target:", 1)[1]
+        if remote_path in mappings:
+            return mappings[remote_path]
 
-    if is_remote:
-        def _should_hash_cmp(path_name):
-            return True
-    else:
-        def _should_hash_cmp(path_name):
-            return path_name == get_filepath()
-
-    for path, addr in vmmap_base_addrs().items():
-        if _should_hash_cmp(path):
-            file = download_file(path) if is_remote else path
-            with open(file, 'rb') as fp:
-                other_file_hash = hashlib.md5(fp.read()).hexdigest()
-
-            if other_file_hash == binary_hash:
-                return addr
-    else:
-        raise Exception("Unable to find the text segment base addr, please report this!")
+    filepath = get_filepath()
+    if filepath in mappings:
+        return mappings[filepath]
+    if is_remote and filepath:
+        # A local symbol file need not have the target's pathname.
+        binary_hash = _digest(filepath)
+        for path, addr in mappings.items():
+            try:
+                if _digest(download_file(path, use_cache=True)) == binary_hash:
+                    return addr
+            except gdb.error:
+                continue
+    raise RuntimeError(f"Unable to find the mapping for {filename or filepath}")
 
 
-@lru_cache()
 def is_32bit():
-    ptr_size = int(gdb.execute("p sizeof(long long)", to_string=True).split("= ")[1].strip(), 0)
-    if ptr_size == 4:
-        return True
-
-    return False
+    return gdb.lookup_type("void").pointer().sizeof == 4
 
 
 def pc():
     try:
-        pc_ = int(gdb.execute("print/x $pc",to_string=True).split(" ")[-1], 16)
-    except Exception:
-        pc_ = None
-
-    return pc_
+        return gdb.selected_frame().pc()
+    except gdb.error:
+        return None
 
 
 #
@@ -172,7 +167,10 @@ def checksec(filename: str) -> Dict[str, bool]:
 
 @lru_cache()
 def is_remote_debug() -> bool:
-    """"Return True is the current debugging session is running through GDB remote session."""
+    """Return whether this inferior is on a GDB remote connection."""
+    connection = getattr(gdb.selected_inferior(), "connection", None)
+    if connection is not None:
+        return connection.type in ("remote", "extended-remote")
     return "remote" in gdb.execute("maintenance print target-stack", to_string=True)
 
 
@@ -192,36 +190,14 @@ def pid() -> int:
 def get_filepath() -> Optional[str]:
     """Return the local absolute path of the file currently debugged."""
     filename = gdb.current_progspace().filename
-    filepath = None
     if is_remote_debug():
-        # if no filename specified, try downloading target from /proc
         if filename is None:
-            pid_ = pid()
-            if pid_ > 0:
-                filepath = download_file(f"/proc/{pid_:d}/exe", use_cache=True)
-        # if target is remote file, download
-        elif filename.startswith("target:"):
-            fname = filename[len("target:") :]
-            filepath = download_file(fname, use_cache=True, local_name=fname)
-
-        elif filename.startswith(".gnu_debugdata for target:"):
-            fname = filename[len(".gnu_debugdata for target:") :]
-            filepath = download_file(fname, use_cache=True, local_name=fname)
-        else:
-            filepath = filename
-    else:
-        if filename is not None:
-            filepath = filename
-        else:
-            # inferior probably did not have name, extract cmdline from info proc
-            filepath = get_path_from_info_proc()
-
-    try:
-        filepath = Path(filepath).resolve()
-    except Exception:
-        err(f"Failed to resolve path in get_filepath(): {filepath}, this error is fatal.")
-
-    return str(filepath) if filepath else None
+            return download_file(f"/proc/{pid()}/exe", use_cache=True)
+        if filename.startswith(("target:", ".gnu_debugdata for target:")):
+            return download_file(filename.split("target:", 1)[1], use_cache=True)
+    elif filename is None:
+        filename = get_path_from_info_proc()
+    return str(Path(filename).resolve()) if filename else None
 
 
 def get_path_from_info_proc() -> Optional[str]:
@@ -232,36 +208,19 @@ def get_path_from_info_proc() -> Optional[str]:
 
 
 def download_file(remote_path: str, use_cache: bool = False, local_name: Optional[str] = None) -> Optional[str]:
-    """Download filename `remote_path` inside the mirror tree inside the `gef.config["gef.tempdir"]`.
-    The tree architecture must be `gef.config["gef.tempdir"]/gef/<local_pid>/<remote_filepath>`.
-    This allow a "chroot-like" tree format."""
-
-    local_root = pathlib.Path(GLOBAL_TMP_DIR) / str(pid())
-    if local_name is None:
-        local_path = local_root / remote_path.strip(os.sep)
-    else:
-        local_path = local_root / local_name.strip(os.sep)
-
-    if use_cache and local_path.exists():
-        return str(local_path.absolute())
-
-    try:
-        local_path.parent.mkdir(parents=True, exist_ok=True)
-        gdb.execute(f"remote get {remote_path} {local_path.absolute()}")
-        local_path = str(local_path.absolute())
-    except gdb.error:
-        # fallback memory view
-        with open(local_path, "w") as f:
-            if is_32bit():
-                f.write(f"00000000-ffffffff rwxp 00000000 00:00 0                    {get_filepath()}\n")
-            else:
-                f.write(f"0000000000000000-ffffffffffffffff rwxp 00000000 00:00 0                    {get_filepath()}\n")
-
-    except Exception as e:
-        err(f"download_file() failed: {e}")
-        local_path = None
-
-    return local_path
+    """Keep a private mirror for the lifetime of the current target only."""
+    global _remote_dir
+    if _remote_dir is None:
+        _remote_dir = tempfile.TemporaryDirectory(prefix="d2d-")
+    key = hashlib.sha256(os.fsencode(local_name or remote_path)).hexdigest()
+    local_path = Path(_remote_dir.name) / key
+    if not use_cache or not local_path.exists():
+        try:
+            gdb.execute(f"remote get {remote_path} {local_path}", to_string=True)
+        except gdb.error:
+            local_path.unlink(missing_ok=True)
+            raise
+    return str(local_path)
 
 
 def is_alive() -> bool:

@@ -5,28 +5,21 @@
 # @keybinding ctrl shift d
 # @runtime PyGhidra
 
-import threading
+from decomp2dbg.server import start_server, stop_server
 
 DEFAULT_HOST = "localhost"
 DEFAULT_PORT = 3662
 
 
-def start_server(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT):
-    """Start the decomp2dbg XML-RPC server."""
-    from decomp2dbg.server import DecLibDecompilerServer
-
-    server = DecLibDecompilerServer(host=host, port=port)
-    t = threading.Thread(target=server.start_xmlrpc_server, daemon=True)
-    t.start()
-    print(f"[+] decomp2dbg server started on {host}:{port}")
-    print("[+] Connect from GDB with: decompiler connect")
-    return server
+def _stop(*args, **kwargs):
+    stop_server()
+    print("[*] decomp2dbg server stopped")
 
 
 def _ask_and_start_server(*args, deci=None, **kwargs):
     """Menu action callback: ask user for host:port and start the server."""
     result = deci.gui_ask_for_string(
-        "Server Host:Port",
+        "Server Host:Port (or 'stop' to stop the server)",
         title="Starting decomp2dbg server on host and port",
         default="localhost:3662"
     )
@@ -34,20 +27,22 @@ def _ask_and_start_server(*args, deci=None, **kwargs):
     if not result:
         return None
 
-    # Parse host:port
+    result = result.strip()
+    if result.lower() == 'stop':
+        _stop()
+        return
+    host, sep, port = result.partition(':')
     try:
-        if ":" in result:
-            host, port_str = result.rsplit(":", 1)
-            port = int(port_str)
-        else:
-            host = result
-            port = DEFAULT_PORT
+        port = int(port) if sep else DEFAULT_PORT
+        if not host or not 1 <= port <= 65535:
+            raise ValueError
     except ValueError:
-        print(f"[!] Invalid port in '{result}', using default")
-        host = DEFAULT_HOST
-        port = DEFAULT_PORT
-
-    start_server(host=host, port=port)
+        print('[!] Expected host:port with a port between 1 and 65535')
+        return
+    try:
+        start_server(host=host, port=port, deci=deci)
+    except OSError as exc:
+        print(f'[!] Cannot listen on {host}:{port}: {exc}. Choose another port or stop the existing service.')
 
 
 def create_plugin(*args, open_dialog_immediately=False, **kwargs):
@@ -56,6 +51,7 @@ def create_plugin(*args, open_dialog_immediately=False, **kwargs):
 
     deci = DecompilerInterface.discover(
         plugin_name="decomp2dbg",
+        thread_artifact_callbacks=False,
         init_plugin=True,
         gui_init_args=args,
         gui_init_kwargs=kwargs,
@@ -70,6 +66,9 @@ def create_plugin(*args, open_dialog_immediately=False, **kwargs):
             _ask_and_start_server,
             category="decomp2dbg",
             shortcut="Ctrl+Shift+D",
+        )
+        deci.gui_register_ctx_menu(
+            "Stopdecomp2dbgServer", "Stop decomp2dbg server", _stop, category="decomp2dbg"
         )
 
     return deci.gui_plugin
@@ -94,9 +93,9 @@ try:
 except ImportError:
     has_ghidra = False
 
-if not has_ida and not has_angr:
+if not has_ida and (has_ghidra or not has_angr):
     create_plugin(open_dialog_immediately=has_ghidra)
-elif has_angr:
+elif not has_ida and has_angr:
     from angrmanagement.plugins import BasePlugin
 
     class AngrBSPluginThunk(BasePlugin):
@@ -106,7 +105,7 @@ elif has_angr:
             self.plugin = create_plugin()
 
         def teardown(self):
-            pass
+            stop_server()
 
 
 def PLUGIN_ENTRY(*args, **kwargs):

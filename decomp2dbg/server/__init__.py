@@ -1,29 +1,27 @@
-#
-# decomp2dbg server module
-#
-# Unified XML-RPC server for decompiler-debugger communication.
-#
+"""Lifecycle for the GUI plugin. Headless servers run in the foreground."""
 
-from decomp2dbg.server.server import DecLibDecompilerServer, DecompilationCache
+from .server import DecLibDecompilerServer, DecompilationCache
 
-__all__ = ['DecLibDecompilerServer', 'DecompilationCache', 'start_server']
+__all__ = ['DecLibDecompilerServer', 'DecompilationCache', 'start_server', 'stop_server']
+
+_active = None
 
 
-def start_server(host: str = "localhost", port: int = 3662):
-    """
-    Start the decomp2dbg XML-RPC server.
+def stop_server():
+    global _active
+    if _active is not None:
+        _active.stop()
+        _active = None
 
-    This function auto-detects the current decompiler and starts the server.
-    Can be called from any supported decompiler (IDA, Binary Ninja, Ghidra, angr).
 
-    Args:
-        host: Host address for XML-RPC server.
-        port: Port for XML-RPC server.
-    """
-    import threading
-
-    server = DecLibDecompilerServer(host=host, port=port)
-    t = threading.Thread(target=server.start_xmlrpc_server, daemon=True)
-    t.start()
-    print(f"[+] decomp2dbg server started on {host}:{port}")
-    return server
+def start_server(host='localhost', port=3662, *, deci=None):
+    """Bind before reporting success. One GUI server owns the change listeners."""
+    global _active
+    if _active is not None and _active.ping():
+        if (deci is None or deci is _active.deci) and (_active.host, _active.port) == (host, port):
+            print(f'[*] decomp2dbg already running on {host}:{port}')
+            return _active
+        stop_server()
+    server = DecLibDecompilerServer(deci=deci, host=host, port=port)
+    _active = server.start_background()
+    return _active

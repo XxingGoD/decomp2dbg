@@ -1,622 +1,391 @@
-#
-# ██████╗ ███████╗ ██████╗ ██████╗ ███╗   ███╗██████╗ ██████╗ ██████╗ ██████╗  ██████╗
-# ██╔══██╗██╔════╝██╔════╝██╔═══██╗████╗ ████║██╔══██╗╚════██╗██╔══██╗██╔══██╗██╔════╝
-# ██║  ██║█████╗  ██║     ██║   ██║██╔████╔██║██████╔╝ █████╔╝██║  ██║██████╔╝██║  ███╗
-# ██║  ██║██╔══╝  ██║     ██║   ██║██║╚██╔╝██║██╔═══╝ ██╔═══╝ ██║  ██║██╔══██╗██║   ██║
-# ██████╔╝███████╗╚██████╗╚██████╔╝██║ ╚═╝ ██║██║     ███████╗██████╔╝██████╔╝╚██████╔╝
-# ╚═════╝ ╚══════╝ ╚═════╝ ╚═════╝ ╚═╝     ╚═╝╚═╝     ╚══════╝╚═════╝ ╚═════╝  ╚═════╝
-#                         Unified DecLib Server
-#
-# A unified decompiler server using declib DecompilerInterface.
-# Works across IDA, Binary Ninja, Ghidra (via pyhidra), and angr.
-#
+"""Unified decomp2dbg XML-RPC server. Only plain Python data crosses GUI threads."""
 
-from xmlrpc.server import SimpleXMLRPCServer, SimpleXMLRPCRequestHandler
-from typing import Dict, List, Optional, Tuple, Set
-import bisect
+from bisect import bisect_right
+from concurrent.futures import Future
+from contextlib import ExitStack
+import socket
 import sys
+import threading
+from uuid import uuid4
+from xmlrpc.server import SimpleXMLRPCServer, SimpleXMLRPCRequestHandler
 
 from declib.api import DecompilerInterface
-from declib.artifacts import (
-    FunctionHeader, StackVariable, Comment, GlobalVariable, Struct, Decompilation
-)
+from declib.artifacts import (Comment, Decompilation, FunctionHeader, GlobalVariable,
+                              StackVariable, Struct)
 
 
 class RequestHandler(SimpleXMLRPCRequestHandler):
-    rpc_paths = ("/RPC2",)
+    rpc_paths = ('/RPC2',)
+    timeout = 10
 
 
 class DecompilationCache:
-    """
-    Cache decompilations with inverted line maps for O(1) address lookup.
-
-    The declib line_map provides: line_num -> Set[addresses_on_that_line]
-    We invert this to: address -> (func_addr, line_num) for fast curr_line lookup.
-    """
+    """One generation of native snapshots. Never retain IDA or Java objects."""
 
     def __init__(self):
-        # func_addr -> Decompilation artifact
-        self._decompilations: Dict[int, Decompilation] = {}
-        # any_addr -> (func_addr, line_num) for O(1) line lookup
-        self._addr_to_line: Dict[int, Tuple[int, int]] = {}
-        # Cached API responses
-        self._function_headers: Optional[Dict] = None
-        self._global_vars: Optional[Dict] = None
-        self._structs: Optional[Dict] = None
-        # func_addr -> function_data API response
-        self._function_data: Dict[int, dict] = {}
-        # sorted (start, end, name) of every function, for containing-function lookup
-        self._function_ranges: Optional[List[Tuple[int, int, str]]] = None
-        self._function_starts: List[int] = []
+        self.headers = None
+        self.globals = None
+        self.structs = None
+        self.starts = []
+        self.ranges = {}
+        self.code = {}
+        self.variables = {}
+        self.token = uuid4().hex
 
-    def _build_addr_to_line_index(self, func_addr: int, line_map: Dict[int, Set[int]]):
-        """Build the inverted index from addresses to line numbers."""
-        if not line_map:
-            return
-        for line_num, addrs in line_map.items():
-            if addrs is None:
-                continue
-            for addr in addrs:
-                # Coerce to native Python int to avoid Java JInt from Ghidra/pyghidra
-                self._addr_to_line[int(addr)] = (int(func_addr), int(line_num))
-
-    def get_line_for_addr(self, addr: int) -> Optional[Tuple[int, int]]:
-        """Get (func_addr, line_num) for a given address, or None if not cached."""
-        return self._addr_to_line.get(addr)
-
-    def set_line_for_addr(self, addr: int, func_addr: int, line_num: int):
-        """Remember the line resolved for an address not directly in the line map."""
-        self._addr_to_line[int(addr)] = (int(func_addr), int(line_num))
-
-    def get_function_data(self, func_addr: int) -> Optional[dict]:
-        return self._function_data.get(func_addr)
-
-    def store_function_data(self, func_addr: int, data: dict):
-        self._function_data[func_addr] = data
-
-    def store_function_ranges(self, ranges: List[Tuple[int, int, str]]):
-        self._function_ranges = sorted(ranges)
-        self._function_starts = [start for start, _, _ in self._function_ranges]
-
-    def get_containing_function(self, addr: int) -> Optional[Tuple[int, str]]:
-        """Get (func_addr, func_name) of the function containing addr, or None."""
-        if not self._function_ranges:
-            return None
-        idx = bisect.bisect_right(self._function_starts, addr) - 1
-        if idx < 0:
-            return None
-        start, end, name = self._function_ranges[idx]
-        if start <= addr < end:
-            return start, name
+    def containing(self, addr):
+        index = bisect_right(self.starts, addr) - 1
+        if index >= 0:
+            start = self.starts[index]
+            if addr < self.ranges[start][0]:
+                return start
         return None
 
-    def get_decompilation(self, func_addr: int) -> Optional[Decompilation]:
-        """Get cached decompilation for a function address."""
-        return self._decompilations.get(func_addr)
+    def store_decompilation(self, func_addr, decomp):
+        lines = decomp.text.splitlines()
+        locations = {}
+        for line, addresses in (decomp.line_map or {}).items():
+            if line is None:
+                continue
+            # Ghidra's PrettyPrinter numbers from 1, Hex-Rays coordinates from 0.
+            row = int(line) - int(decomp.decompiler == 'ghidra')
+            if 0 <= row < len(lines):
+                for addr in addresses or ():
+                    locations[int(addr)] = row
+        if lines:
+            locations[func_addr] = 0
+        self.code[func_addr] = lines, sorted(locations), locations
 
-    def store_decompilation(self, func_addr: int, decomp: Decompilation):
-        """Store a decompilation and build its address-to-line index."""
-        self._decompilations[func_addr] = decomp
-        if decomp.line_map:
-            self._build_addr_to_line_index(func_addr, decomp.line_map)
-
-    def invalidate_function(self, func_addr: int):
-        """Invalidate cache for a specific function."""
-        if func_addr in self._decompilations:
-            # Remove address-to-line mappings for this function
-            addrs_to_remove = [
-                addr for addr, (faddr, _) in self._addr_to_line.items()
-                if faddr == func_addr
-            ]
-            for addr in addrs_to_remove:
-                del self._addr_to_line[addr]
-            del self._decompilations[func_addr]
-        self._function_data.pop(func_addr, None)
-        # Also invalidate function headers since function may have changed
-        self.invalidate_function_headers()
-
-    def invalidate_function_headers(self):
-        """Invalidate the function headers cache."""
-        self._function_headers = None
-        self._function_ranges = None
-        self._function_starts = []
-
-    def invalidate_global_vars(self):
-        """Invalidate the global vars cache."""
-        self._global_vars = None
-
-    def invalidate_structs(self):
-        """Invalidate the structs cache."""
-        self._structs = None
-
-    def invalidate_all(self):
-        """Invalidate all caches."""
-        self._decompilations.clear()
-        self._addr_to_line.clear()
-        self._function_data.clear()
-        self.invalidate_function_headers()
-        self._global_vars = None
-        self._structs = None
+    def response(self, entry, addr):
+        lines, addresses, locations = self.code[entry]
+        row = locations.get(addr)
+        if row is None and addresses:
+            i = bisect_right(addresses, addr)
+            nearest = min(addresses[max(0, i-1):i+1], key=lambda a: abs(a - addr))
+            row = locations[nearest]
+        _, name = self.ranges.get(entry, (None, None))
+        return dict(decompilation=lines, curr_line=row, func_name=name)
 
 
 class DecLibDecompilerServer:
-    """
-    XML-RPC server using declib DecompilerInterface internally.
-
-    Provides the same API as the original d2d servers but uses declib
-    for unified decompiler access across IDA, Binary Ninja, Ghidra, and angr.
-    """
-
-    def __init__(self, deci: Optional[DecompilerInterface] = None, host: str = "localhost", port: int = 3662):
-        """
-        Initialize the server.
-
-        Args:
-            deci: Optional DecompilerInterface instance. If None, will auto-discover.
-            host: Host address for XML-RPC server.
-            port: Port for XML-RPC server.
-        """
+    def __init__(self, deci=None, host='localhost', port=3662):
         self.host = host
         self.port = port
-        self.deci = deci if deci is not None else DecompilerInterface.discover()
+        self.deci = deci if deci is not None else DecompilerInterface.discover(thread_artifact_callbacks=False)
+        self._gui = None if self.deci.headless else self.deci.name
+        self._closed = threading.Event()
+        self._resources = ExitStack()
+        self._rpc = None
+        self._worker = None
+        self._lock = threading.RLock()
         self.cache = DecompilationCache()
-        self._base_addr: Optional[int] = None
+        self._base_addr = None
 
-        # Register artifact change callbacks for cache invalidation
-        self._register_artifact_callbacks()
+    def _dispatch(self, func, *args, write=False):
+        """Dispatch only cache misses. Never hold the cache lock across a GUI wait."""
+        def run():
+            if self._closed.is_set():
+                raise RuntimeError('Decompiler server stopped')
+            return func(*args)
 
-        # Pre-populate caches
-        self.function_headers()
-        self.global_vars()
+        result = Future()
 
-    def _register_artifact_callbacks(self):
-        """Register declib artifact change callbacks for cache invalidation."""
-        # Function header changes -> invalidate that function's cache
-        self.deci.artifact_change_callbacks[FunctionHeader].append(
-            lambda fh, **kw: self.cache.invalidate_function(fh.addr)
-        )
+        def invoke():
+            if result.set_running_or_notify_cancel():
+                try:
+                    result.set_result(run())
+                except BaseException as exc:
+                    result.set_exception(exc)
+            return 1
 
-        # Stack variable changes -> invalidate containing function
-        self.deci.artifact_change_callbacks[StackVariable].append(
-            lambda sv, **kw: self.cache.invalidate_function(sv.addr)
-        )
-
-        # Comment changes -> invalidate containing function
-        self.deci.artifact_change_callbacks[Comment].append(
-            lambda cmt, **kw: self._invalidate_containing_function(cmt.addr)
-        )
-
-        # Global var changes -> invalidate global_vars cache
-        self.deci.artifact_change_callbacks[GlobalVariable].append(
-            lambda gv, **kw: self.cache.invalidate_global_vars()
-        )
-
-        # Struct changes -> invalidate structs cache
-        self.deci.artifact_change_callbacks[Struct].append(
-            lambda s, **kw: self.cache.invalidate_structs()
-        )
-
-    def _invalidate_containing_function(self, addr: int):
-        """Invalidate the function containing the given address."""
-        # Check if we have a cached line mapping for this address
-        cached = self.cache.get_line_for_addr(addr)
-        if cached:
-            func_addr, _ = cached
-            self.cache.invalidate_function(func_addr)
-            return
-
-        # Otherwise, find the function containing this address
+        if self._gui == 'ida':
+            import idaapi
+            if idaapi.is_main_thread():
+                return run()
+            flags = idaapi.MFF_WRITE if write else idaapi.MFF_READ
+            if idaapi.execute_sync(invoke, flags) == -1:
+                raise RuntimeError('IDA refused main-thread request')
+        elif self._gui == 'ghidra':
+            from jpype import JClass, JProxy
+            swing = JClass('javax.swing.SwingUtilities')
+            if swing.isEventDispatchThread():
+                return run()
+            swing.invokeLater(JProxy('java.lang.Runnable', dict(run=invoke)))
+        else:
+            return run()
         try:
-            func = self.deci.get_func_containing(addr)
-            if func:
-                self.cache.invalidate_function(func.addr)
-        except (NotImplementedError, Exception):
-            # If we can't find the function, invalidate all decompilations
-            self.cache.invalidate_all()
+            return result.result(timeout=15)
+        finally:
+            result.cancel()
 
-    def _containing_function(self, addr: int) -> Optional[Tuple[int, str]]:
-        """
-        Get (func_addr, func_name) of the function containing addr, using a cached
-        range index so that no decompilation is needed to resolve it.
-        """
-        if self.cache._function_ranges is None:
-            ranges = []
-            try:
-                for func_addr, func in self.deci.functions.items():
-                    func_addr = int(func_addr)
-                    size = int(func.size) if func.size else 1
-                    ranges.append((func_addr, func_addr + size, str(func.name) if func.name else ""))
-            except Exception as e:
-                print(f"[decomp2dbg] Failed to build function ranges: {e}")
-            self.cache.store_function_ranges(ranges)
+    def invalidate(self, *args, **kwargs):
+        # Replacing the generation prevents an in-flight read from republishing stale data.
+        with self._lock:
+            self.cache = DecompilationCache()
+            self._base_addr = None
 
-        return self.cache.get_containing_function(addr)
+    def invalidate_code(self, *args, **kwargs):
+        with self._lock:
+            old = self.cache
+            if not old.code and not old.variables:
+                return
+            new = DecompilationCache()
+            new.headers, new.globals, new.structs = old.headers, old.globals, old.structs
+            new.starts, new.ranges, new.token = old.starts, old.ranges, old.token
+            self.cache = new
+
+    def _listen(self, callbacks, handler):
+        callbacks.append(handler)
+        self._resources.callback(callbacks.remove, handler)
+
+    def _watch(self):
+        deci = self.deci
+        for artifact in (FunctionHeader, GlobalVariable, Struct):
+            self._listen(deci.artifact_change_callbacks[artifact], self.invalidate)
+        for artifact in (StackVariable, Comment, Decompilation):
+            self._listen(deci.artifact_change_callbacks[artifact], self.invalidate_code)
+        self._listen(deci.undo_event_callbacks, self.invalidate)
+        self._listen(deci.decompiler_closed_callbacks, self.stop)
+        if self._gui == 'ida':
+            from .ida import watch_database
+            self._resources.callback(watch_database(self).unhook)
+        if self._gui in ('ida', 'ghidra') and not deci.artifact_watchers_started:
+            self._resources.callback(self._stop_watchers)
+            deci.start_artifact_watchers()
+
+    def _stop_watchers(self):
+        deci = self.deci
+        if deci.artifact_watchers_started:
+            if self._gui == 'ghidra':
+                # declib 4.5 drops the monitor reference without removing the listener.
+                deci.currentProgram.removeListener(deci._data_monitor)
+            deci.stop_artifact_watchers()
 
     @property
-    def base_addr(self) -> int:
-        """Get the binary base address."""
+    def base_addr(self):
         if self._base_addr is None:
-            self._base_addr = self.deci.binary_base_addr
+            self._base_addr = int(self._dispatch(lambda: self.deci.binary_base_addr))
         return self._base_addr
 
-    def rebase_addr(self, addr: int, down: bool = False) -> int:
-        """
-        Convert between GDB client addresses and decompiler-internal addresses
-        using the declib art_lifter for correct cross-decompiler support.
-
-        Args:
-            addr: The address to convert.
-            down: If True, convert decompiler-internal -> GDB offset (for sending to client).
-                  If False, convert GDB address -> decompiler-internal (for receiving from client).
-        """
+    def rebase_addr(self, addr, down=False):
+        # declib's public artifact addresses are already RVAs. Explicit strings also
+        # avoid XML-RPC's signed 32-bit integer limit and high-RVA ambiguity.
         if down:
-            # decompiler-internal -> absolute -> offset from binary base
-            abs_addr = self.deci.art_lifter.lower_addr(addr)
-            return abs_addr - self.base_addr
-        else:
-            # GDB address -> decompiler-internal
-            # If addr < base_addr, treat as PIE offset and add base to get absolute
-            if addr < self.base_addr:
-                abs_addr = addr + self.base_addr
-            else:
-                abs_addr = addr
-            return self.deci.art_lifter.lift_addr(abs_addr)
+            return int(addr)
+        if isinstance(addr, str) and addr.startswith('rva:'):
+            return int(addr[4:])
+        addr = int(addr)
+        return addr if addr < self.base_addr else addr - self.base_addr
 
-    #
-    # Public XML-RPC API
-    #
+    def _load_headers(self, cache):
+        headers, ranges = {}, {}
+        for address, func in self.deci.functions.items():
+            start = int(address)
+            name = str(func.name or '')
+            size = max(0, int(func.size or 0))
+            ranges[start] = (start + max(1, size), name)
+            if name and not name.startswith('.') and '@' not in name:
+                headers[str(start)] = dict(name=name, size=size)
+        with self._lock:
+            cache.starts, cache.ranges = sorted(ranges), ranges
+            cache.headers = headers
+        return headers
 
-    def decompile(self, addr: int) -> dict:
-        """
-        Decompile the function containing the given address.
+    def function_headers(self):
+        cache = self.cache
+        if cache.headers is None:
+            return self._dispatch(self._load_headers, cache)
+        return cache.headers
 
-        Returns a dict with:
-            - decompilation: List of decompiled lines (or None)
-            - curr_line: Current line number (0-indexed, or None)
-            - func_name: Function name (or None)
-        """
-        resp = {
-            "decompilation": None,
-            "curr_line": None,
-            "func_name": None,
-        }
+    def _load_globals(self, cache):
+        cache.globals = {str(int(a)): {'name': str(v.name)}
+                         for a, v in self.deci.global_vars.items() if v.name}
+        return cache.globals
 
+    def global_vars(self):
+        cache = self.cache
+        if cache.globals is None:
+            return self._dispatch(self._load_globals, cache)
+        return cache.globals
+
+    def symbol_changes(self, token):
+        cache = self.cache
+        if token == cache.token:
+            return None
+        headers = cache.headers if cache.headers is not None else self._dispatch(self._load_headers, cache)
+        variables = cache.globals if cache.globals is not None else self._dispatch(self._load_globals, cache)
+        return dict(token=cache.token, function_headers=headers, global_vars=variables)
+
+    def _lookup(self, addr):
         addr = self.rebase_addr(addr)
+        cache = self.cache
+        if cache.headers is None:
+            self._dispatch(self._load_headers, cache)
+        return cache, addr, cache.containing(addr)
 
-        # Resolve the containing function without decompiling, so that every address
-        # in an already decompiled function is served from the cache
-        containing = self._containing_function(addr)
-        cached_line = self.cache.get_line_for_addr(addr)
-        if containing is not None:
-            func_addr, func_name = containing
-        elif cached_line is not None:
-            func_addr, func_name = cached_line[0], None
-        else:
-            func_addr, func_name = None, None
+    def decompile(self, addr):
+        cache, addr, entry = self._lookup(addr)
+        if entry not in cache.code:
+            empty = dict(decompilation=None, curr_line=None, func_name=None)
+            if entry is None:
+                return empty
+            decomp = self._dispatch(self.deci.decompile, entry, True, write=True)
+            if decomp is None or not decomp.text:
+                return empty
+            entry = int(decomp.addr)
+            cache.store_decompilation(entry, decomp)
+        return cache.response(entry, addr)
 
-        decomp = self.cache.get_decompilation(func_addr) if func_addr is not None else None
-        if decomp is None:
-            # Decompile with line mapping enabled
-            try:
-                decomp = self.deci.decompile(addr, map_lines=True)
-            except Exception as e:
-                print(f"[decomp2dbg] Decompilation failed: {e}")
-                return resp
-
-            if decomp is None or decomp.text is None:
-                return resp
-
-            # Store in cache
-            self.cache.store_decompilation(decomp.addr, decomp)
-            cached_line = self.cache.get_line_for_addr(addr)
-
-        func_addr = int(decomp.addr)
-        if containing is None or containing[0] != func_addr:
-            # the range index disagrees with the decompiler, trust the decompiler
-            func_name = None
-
-        # Get decompilation lines
-        resp["decompilation"] = decomp.text.split('\n')
-
-        # Find current line from line_map
-        # Note: coerce to int() to avoid Java JInt objects from Ghidra/pyghidra
-        # leaking into the XML-RPC response (which cannot marshal them).
-        if cached_line is not None and cached_line[0] == func_addr:
-            resp["curr_line"] = int(cached_line[1])
-        elif decomp.line_map:
-            # Address not found directly, find closest and remember it
-            closest = self._find_closest_line(addr, decomp.line_map)
-            if closest is not None:
-                resp["curr_line"] = int(closest)
-                self.cache.set_line_for_addr(addr, func_addr, closest)
-
-        # Get function name
-        if func_name:
-            resp["func_name"] = func_name
-        else:
-            try:
-                func = self.deci.fast_get_function(func_addr)
-                resp["func_name"] = str(func.name) if func else None
-            except (NotImplementedError, Exception):
-                # Fallback: try to get from functions dict
-                try:
-                    func = self.deci.functions.get(func_addr)
-                    resp["func_name"] = str(func.name) if func else None
-                except Exception:
-                    pass
-
-        return resp
-
-    def _find_closest_line(self, target_addr: int, line_map: Dict[int, Set[int]]) -> Optional[int]:
-        """Find the line number with an address closest to target_addr."""
-        best_line = None
-        best_distance = float('inf')
-
-        for line_num, addrs in line_map.items():
-            if not addrs:
-                continue
-            for addr in addrs:
-                distance = abs(int(addr) - int(target_addr))
-                if distance < best_distance:
-                    best_distance = distance
-                    best_line = int(line_num)
-
-        return best_line
-
-    def function_data(self, addr: int) -> dict:
-        """
-        Get stack variables and register variables for the function at addr.
-
-        Returns a dict with:
-            - stack_vars: List of stack variable dicts
-            - reg_vars: List of register variable dicts
-        """
-        resp = {
-            "stack_vars": [],
-            "reg_vars": []
-        }
-
-        addr = self.rebase_addr(addr)
-        containing = self._containing_function(addr)
-        func_addr = containing[0] if containing is not None else addr
-
-        cached = self.cache.get_function_data(func_addr)
-        if cached is not None:
-            return cached
-
+    def _variables(self, entry):
+        if self.deci.name == 'ida':
+            from .ida import function_data
+            data = function_data(self.deci.art_lifter.lower_addr(entry))
+            if data is None:
+                return None
+            _, stack, registers = data
+            return stack, registers
+        # ArtifactDict.get() fetches twice: once for membership and again for the value.
         try:
-            # Get the function at this address. Avoid functions.get(), which looks the
-            # function up twice (and decompiles twice on Ghidra).
-            try:
-                func = self.deci.functions[func_addr]
-            except KeyError:
-                func = None
-            if func is None:
-                # Try to find function containing this address
-                func = self.deci.get_func_containing(addr)
+            func = self.deci.functions[entry]
+        except KeyError:
+            return None
+        stack = [dict(name=str(v.name), type=str(v.type or ''), from_sp=None,
+                      frame_offset=str(int(offset)), from_frame=str(-int(offset)))
+                 for offset, v in func.stack_vars.items() if v.name and offset is not None]
+        args = func.header.args if func.header else {}
+        registers = [dict(name=str(v.name or ''), type=str(v.type or ''), index=int(i), reg_name=f'arg{int(i)}')
+                     for i, v in sorted((args or {}).items())]
+        return stack, registers
 
-            if func is None:
-                return resp
+    def function_data(self, addr):
+        cache, addr, entry = self._lookup(addr)
+        if entry is None:
+            return dict(stack_vars=[], reg_vars=[], at_entry=False)
+        if entry not in cache.variables:
+            data = self._dispatch(self._variables, entry, write=True)
+            if data is None:
+                return dict(stack_vars=[], reg_vars=[], at_entry=False)
+            cache.variables[entry] = data
+        stack, registers = cache.variables[entry]
+        return dict(stack_vars=stack, reg_vars=registers, entry=str(entry), at_entry=addr == entry)
 
-            # Get stack variables
-            # Note: coerce all values to native Python types to avoid Java objects
-            # from Ghidra/pyghidra leaking into the XML-RPC response.
-            for offset, svar in func.stack_vars.items():
-                stack_var_info = {
-                    "name": str(svar.name) if svar.name else "",
-                    "type": str(svar.type) if svar.type else "",
-                    "from_sp": None,
-                    "from_frame": str(abs(int(offset))) if offset is not None else None,
-                }
-                resp["stack_vars"].append(stack_var_info)
+    def _load_structs(self, cache):
+        structs = {}
+        for name, struct in self.deci.structs.items():
+            members = [dict(name=str(member.name or ''), type=str(member.type or ''),
+                            size=int(member.size or 0), offset=int(offset))
+                       for offset, member in (struct.members or {}).items()]
+            structs[str(name)] = dict(name=str(name), members=members)
+        cache.structs = structs
+        return structs
 
-            # Get function arguments as register variables
-            if func.header and func.header.args:
-                for arg_offset, arg in func.header.args.items():
-                    reg_var_info = {
-                        "name": str(arg.name) if arg.name else "",
-                        "type": str(arg.type) if arg.type else "",
-                        "reg_name": f"arg{int(arg_offset)}",
-                    }
-                    resp["reg_vars"].append(reg_var_info)
+    def structs(self):
+        cache = self.cache
+        if cache.structs is None:
+            return self._dispatch(self._load_structs, cache)
+        return cache.structs
 
-        except Exception as e:
-            print(f"[decomp2dbg] function_data failed: {e}")
-            return resp
-
-        self.cache.store_function_data(func_addr, resp)
-        return resp
-
-    def function_headers(self) -> dict:
-        """
-        Get all function headers in the binary.
-
-        Returns a dict mapping rebased address (as string) to:
-            - name: Function name
-            - size: Function size
-        """
-        # Return cached if available
-        if self.cache._function_headers is not None:
-            return self.cache._function_headers
-
-        resp = {}
-        try:
-            for addr, func in self.deci.functions.items():
-                # Skip library functions if possible
-                name = func.name
-                if not name:
-                    continue
-
-                name = str(name)
-                # Skip PLT/GOT functions
-                if name.startswith(".") or "@" in name:
-                    continue
-
-                rebased_addr = str(int(self.rebase_addr(addr, down=True)))
-                resp[rebased_addr] = {
-                    "name": name,
-                    "size": int(func.size) if func.size else 0
-                }
-        except Exception as e:
-            print(f"[decomp2dbg] function_headers failed: {e}")
-
-        self.cache._function_headers = resp
-        return resp
-
-    def global_vars(self) -> dict:
-        """
-        Get all global variables in the binary.
-
-        Returns a dict mapping rebased address (as string) to:
-            - name: Variable name
-        """
-        # Return cached if available
-        if self.cache._global_vars is not None:
-            return self.cache._global_vars
-
-        resp = {}
-        try:
-            for addr, gvar in self.deci.global_vars.items():
-                name = gvar.name
-                if not name:
-                    continue
-
-                rebased_addr = str(int(self.rebase_addr(addr, down=True)))
-                resp[rebased_addr] = {
-                    "name": str(name)
-                }
-        except Exception as e:
-            print(f"[decomp2dbg] global_vars failed: {e}")
-
-        self.cache._global_vars = resp
-        return resp
-
-    def structs(self) -> dict:
-        """
-        Get all struct definitions.
-
-        Returns a dict mapping struct name to:
-            - name: Struct name
-            - members: List of member dicts with name, type, size
-        """
-        # Return cached if available
-        if self.cache._structs is not None:
-            return self.cache._structs
-
-        resp = {}
-        try:
-            for name, struct in self.deci.structs.items():
-                struct_info = {
-                    "name": str(name),
-                    "members": []
-                }
-
-                if struct.members:
-                    for offset, member in struct.members.items():
-                        member_info = {
-                            "name": str(member.name) if member.name else "",
-                            "type": str(member.type) if member.type else "",
-                            "size": int(member.size) if member.size else 0,
-                            "offset": int(offset)
-                        }
-                        struct_info["members"].append(member_info)
-
-                resp[str(name)] = struct_info
-        except Exception as e:
-            print(f"[decomp2dbg] structs failed: {e}")
-
-        self.cache._structs = resp
-        return resp
-
-    def breakpoints(self) -> dict:
-        """Get breakpoints (not implemented - returns empty dict)."""
+    def breakpoints(self):
         return {}
 
-    def binary_path(self) -> str:
-        """Get the filesystem path of the binary being decompiled."""
+    def binary_path(self):
+        return self._dispatch(lambda: str(self.deci.binary_path or ''))
+
+    def versions(self):
+        return self._dispatch(self._versions, write=True)
+
+    def _versions(self):
+        result = dict(name=self.deci.name, version='unknown', python=sys.version)
+        if self.deci.name == 'ida':
+            import idaapi
+            result['version'] = idaapi.get_kernel_version()
+            if idaapi.init_hexrays_plugin():
+                result['hexrays'] = idaapi.get_hexrays_version()
+        elif self.deci.name == 'binja':
+            import binaryninja
+            result['version'] = binaryninja.core_version()
+        elif self.deci.name == 'angr':
+            import angr
+            result['version'] = angr.__version__
+        elif self.deci.name == 'ghidra':
+            result['version'] = 'pyghidra'
+        return result
+
+    def focus_address(self, addr):
+        return self._dispatch(self.deci.gui_goto, self.rebase_addr(addr), write=True) is not False
+
+    def ping(self):
+        return not self._closed.is_set()
+
+    def _bind(self):
+        if self._rpc is not None or self._closed.is_set():
+            raise RuntimeError('Server already started or stopped')
+        rpc = SimpleXMLRPCServer((self.host, self.port), requestHandler=RequestHandler,
+                                 logRequests=False, allow_none=True)
+        self._resources.callback(rpc.server_close)
+        self.port = rpc.server_address[1]
+        rpc.timeout = 0.25
         try:
-            return self.deci.binary_path or ""
-        except Exception:
-            return ""
+            rpc.register_introspection_functions()
+            for method in (self.decompile, self.function_headers, self.function_data, self.symbol_changes,
+                           self.global_vars, self.structs, self.breakpoints, self.binary_path,
+                           self.versions, self.focus_address, self.ping):
+                rpc.register_function(method)
+            self._dispatch(self._watch, write=True)
+            self._rpc = rpc
+        except BaseException:
+            self.stop()
+            raise
 
-    def versions(self) -> dict:
-        """Get version information about the decompiler environment."""
-        resp = {
-            "name": self.deci.name,
-            "version": "unknown",
-            "python": sys.version,
-        }
+    def _serve(self):
+        rpc = self._rpc
+        assert rpc is not None
+        while not self._closed.is_set():
+            try:
+                rpc.handle_request()
+            except (OSError, ValueError):
+                if not self._closed.is_set():
+                    raise
 
-        # Try to get decompiler-specific version info
+    def start_background(self):
+        if self.deci.headless and self.deci.name == 'ida':
+            raise RuntimeError('idalib requires start_xmlrpc_server() on the main thread')
+        self._bind()
+        self._worker = threading.Thread(target=self._serve, name='decomp2dbg', daemon=True)
         try:
-            if self.deci.name == "ida":
-                import idaapi
-                resp["version"] = idaapi.get_kernel_version()
-                if idaapi.init_hexrays_plugin():
-                    resp["hexrays"] = idaapi.get_hexrays_version()
-            elif self.deci.name == "binja":
-                import binaryninja
-                resp["version"] = binaryninja.core_version()
-            elif self.deci.name == "angr":
-                import angr
-                resp["version"] = angr.__version__
-            elif self.deci.name == "ghidra":
-                resp["version"] = "pyhidra"
-        except Exception:
-            pass
+            self._worker.start()
+        except BaseException:
+            self.stop()
+            raise
+        print(f'[+] decomp2dbg server started on {self.host}:{self.port}')
+        return self
 
-        return resp
-
-    def focus_address(self, addr: int) -> bool:
-        """
-        Focus the given address in the decompiler GUI.
-
-        Returns True if successful, False otherwise.
-        """
+    def start_xmlrpc_server(self, host=None, port=None):
+        if host is not None:
+            self.host = host
+        if port is not None:
+            self.port = port
+        self._bind()
+        print(f'[+] Starting XMLRPC server: {self.host}:{self.port}', flush=True)
+        print('[+] Registered decompilation server!', flush=True)
         try:
-            addr = self.rebase_addr(addr)
-            self.deci.gui_goto(addr)
-            return True
-        except Exception:
-            return False
+            self._serve()
+        finally:
+            self.stop()
 
-    def ping(self) -> bool:
-        """Check if the server is alive."""
-        return True
+    def stop(self, **kwargs):
+        # Never join a worker waiting for execute_sync from the GUI thread.
+        if not self._closed.is_set():
+            self._dispatch(self._close, write=True)
 
-    #
-    # XML-RPC Server
-    #
-
-    def start_xmlrpc_server(self, host: str = None, port: int = None):
-        """
-        Start the XML-RPC server.
-
-        Args:
-            host: Host address (defaults to self.host)
-            port: Port number (defaults to self.port)
-        """
-        host = host or self.host
-        port = port or self.port
-
-        print(f"[+] Starting XMLRPC server: {host}:{port}")
-        server = SimpleXMLRPCServer(
-            (host, port),
-            requestHandler=RequestHandler,
-            logRequests=False,
-            allow_none=True
-        )
-        server.register_introspection_functions()
-        server.register_function(self.decompile)
-        server.register_function(self.function_headers)
-        server.register_function(self.function_data)
-        server.register_function(self.global_vars)
-        server.register_function(self.structs)
-        server.register_function(self.breakpoints)
-        server.register_function(self.binary_path)
-        server.register_function(self.versions)
-        server.register_function(self.focus_address)
-        server.register_function(self.ping)
-        print("[+] Registered decompilation server!")
-        while True:
-            server.handle_request()
+    def _close(self):
+        self._closed.set()
+        if self._rpc is not None:
+            # A pending selector can hold a Linux listener open past close().
+            # Wake it without joining a worker that might itself be waiting on IDA.
+            try:
+                self._rpc.socket.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                # Platforms that disallow shutdown on listening sockets use close.
+                pass
+        self._resources.close()
+        self.invalidate()

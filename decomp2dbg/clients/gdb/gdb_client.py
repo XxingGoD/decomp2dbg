@@ -2,13 +2,15 @@ import textwrap
 import argparse
 import contextlib
 import io
+import re
 
 import gdb
 
 from ..client import DecompilerClient
-from ...utils import *
-from .utils import *
+from ...utils import err, info, warn
+from .utils import checksec, clear_runtime_caches, find_text_segment_base_addr, get_filepath, is_alive, is_remote_debug
 from .symbol_mapper import SymbolMapper
+from .variables import VariableMapper
 from .decompiler_pane import DecompilerPane
 
 #
@@ -21,14 +23,33 @@ class GDBDecompilerClient(DecompilerClient):
         super(GDBDecompilerClient, self).__init__(name=name, host=host, port=port)
         self.gdb_client: "GDBClient" = gdb_client
         self.symbol_mapper = SymbolMapper()
+        self.variables = VariableMapper()
         self._is_pie = None
-        self._lvar_bptr = None
-        self._last_synced_syms = None
+        self._symbol_token = ""
+
+    def connect(self, name=None, host=None, port=None, *, base_addr_start=None, base_addr_end=None):
+        if self.connected:
+            self.disconnect()
+        clear_runtime_caches()
+        self.gdb_client.base_addr_start = base_addr_start
+        self.gdb_client.base_addr_end = base_addr_end
+        self.gdb_client.base_manually_set = base_addr_start is not None
+        try:
+            return super().connect(name=name, host=host, port=port)
+        finally:
+            if not self.connected and self.gdb_client.base_manually_set:
+                self.gdb_client._reset_target()
 
     @property
-    @lru_cache()
     def text_base_addr(self):
         return self.gdb_client.base_addr_start
+
+    def _clear_loaded_state(self):
+        self._symbol_token = ""
+        self._is_pie = None
+        self.clear_variables()
+        self.symbol_mapper.clear()
+        self.symbol_mapper.text_base_addr = None
 
     @property
     def is_pie(self):
@@ -38,61 +59,52 @@ class GDBDecompilerClient(DecompilerClient):
         return self._is_pie
 
     def rebase_addr(self, addr, up=False):
-        corrected_addr = addr
-        if self.is_pie or self.gdb_client.base_manually_set:
-            if up:
-                corrected_addr += self.text_base_addr
-            else:
-                corrected_addr -= self.text_base_addr
-
-        return corrected_addr
+        if self.supports_offsets or self.gdb_client.base_manually_set or self.is_pie:
+            base = self.text_base_addr
+            if base is None:
+                raise RuntimeError("No target base address available")
+            return addr + base if up else addr - base
+        return addr
 
     def decompiler_connected(self):
-        self._last_synced_syms = None
         self.gdb_client.on_decompiler_connected(self.name)
 
     def decompiler_disconnected(self):
         self.gdb_client.on_decompiler_disconnected(self.name)
 
     def update_symbols(self):
-        self.symbol_mapper.text_base_addr = self.text_base_addr
-
-        global_vars, func_headers = self.update_global_vars(), self.update_function_headers()
-        syms_to_add = []
-        sym_name_set = set()
-        global_var_size = 8
-
+        self.gdb_client.ensure_target()
         if not self.native_sym_support:
-            err("Native symbol support is required to run decomp2dbg, assure you have coreutils installed.")
             return False
 
-        # add symbols with native support if possible
+        changes = self.symbol_changes(self._symbol_token)
+        if changes is None:
+            return True
+
+        func_headers = changes["function_headers"]
+        global_vars = changes["global_vars"]
+        syms_to_add = []
+        sym_name_set = set()
         for addr, func in func_headers.items():
             syms_to_add.append((func["name"], int(addr, 0), "function", func["size"]))
             sym_name_set.add(func["name"])
 
         for addr, global_var in global_vars.items():
-            clean_name = re.sub(r"[^a-zA-Z0-9_]", "_", global_var['name'])
-            # never re-add globals with the same name as a func
-            if clean_name in sym_name_set:
-                continue
+            clean_name = re.sub(r"[^a-zA-Z0-9_]", "_", global_var["name"])
+            if clean_name not in sym_name_set:
+                syms_to_add.append((clean_name, int(addr, 0), "object", 8))
 
-            syms_to_add.append((clean_name, int(addr, 0), "object", global_var_size))
-
-        # rebuilding the symbol file is expensive (gcc + objcopy), so skip it when nothing changed
-        sync_key = (self.symbol_mapper.text_base_addr, tuple(syms_to_add))
-        if sync_key == self._last_synced_syms:
-            return True
-
+        # The mapper replaces the entire symbol set, including an empty one.
+        self._symbol_token = ""
         try:
+            self.symbol_mapper.text_base_addr = self.text_base_addr
             if not self.symbol_mapper.add_native_symbols(syms_to_add):
                 return False
         except Exception as e:
             err(f"Failed to set symbols natively: {e}")
-            self.native_sym_support = False
             return False
 
-        self._last_synced_syms = sync_key
+        self._symbol_token = changes["token"]
         return True
 
     def update_global_vars(self):
@@ -101,115 +113,11 @@ class GDBDecompilerClient(DecompilerClient):
     def update_function_headers(self):
         return self.function_headers
 
-    def _clean_type_str(self, type_str):
-        if "__" in type_str:
-            type_str = type_str.replace("__", "")
-            idx = type_str.find("[")
-            if idx != -1:
-                type_str = type_str[:idx] + "_t" + type_str[idx:]
-            else:
-                type_str += "_t"
-        type_str = type_str.replace("unsigned ", "u")
-
-        return type_str
-
-    @lru_cache()
-    def _ptr_size(self) -> int:
-        return gdb.lookup_type("void").pointer().sizeof
-
-    def _get_frame(self) -> int | None:
-        # We want to extract the "frame at" thing.
-        # pwndbg> info frame
-        # Stack level 0, frame at 0x7fffffffe130:
-        #  rip = 0x555555555185 in main (main.c:7); saved rip = 0x7ffff7c2773b
-        #  called by frame at 0x7fffffffe1d0
-        #  source language c.
-        #  Arglist at 0x7fffffffe120, args: 
-        #  Locals at 0x7fffffffe120, Previous frame's sp is 0x7fffffffe130
-        #  Saved registers:
-        #   rbp at 0x7fffffffe120, rip at 0x7fffffffe128
-        try:
-            frame_txt: str = gdb.execute("info frame", to_string=True)
-            match = re.search(r"frame at (0x[0-9a-fA-F]+):", frame_txt)
-            if match:
-                frame_addr = int(match.group(1), 16)
-                if frame_addr == 0:
-                    # Happens sometimes at the binary entrypoint
-                    return None
-                # GDB for some reason returns one ptr past retaddr
-                return frame_addr - self._ptr_size()
-            return None
-        except Exception:
-            return None
-
     def update_function_data(self, addr):
-        func_data = self.function_data(addr)
-        reg_vars = func_data.get("reg_vars", [])
-        stack_vars = func_data.get("stack_vars", [])
+        self.variables.update(self.function_data(addr))
 
-        for var in reg_vars:
-            name = var["name"]
-            type_str = self._clean_type_str(var['type'])
-            reg_name = var['reg_name']
-            expr = f"""(({type_str}) (${reg_name}))"""
-
-            try:
-                gdb.execute(f"set ${name} = {expr}")
-                type_unknown = False
-            except Exception:
-                type_unknown = True
-
-            if type_unknown:
-                try:
-                    gdb.execute(f"set ${name} = (${reg_name})")
-                except Exception:
-                    continue
-
-        for stack_var in stack_vars:
-            var_name = stack_var['name']
-            type_str = self._clean_type_str(stack_var['type'])
-            # Have to use .get() because of ghidra
-            from_sp_str: None | str = stack_var.get("from_sp")
-            from_frame_str: None | str = stack_var.get("from_frame")
-
-            # We prefer from sp, because sp always exists while it may be
-            # hard/unstable/impossible to find the frame
-            # We don't account for architectures where the stack goes in the
-            # different direction.
-            if from_sp_str is not None:
-                from_sp: int = int(from_sp_str, 0)
-                try:
-                    gdb.execute(f"set ${var_name} = ({type_str}*) ($sp + {from_sp})")
-                    type_unknown = False
-                except Exception:
-                    type_unknown = True
-
-                if type_unknown:
-                    try:
-                        gdb.execute(f"set ${var_name} = ($sp + {from_sp})")
-                    except Exception:
-                        continue
-            else:
-                if from_frame_str is None:
-                    # Should never happen.
-                    continue
-
-                from_frame: int = int(from_frame_str, 0)
-                frame_addr: int | None = self._get_frame()
-                if frame_addr is None:
-                    continue
-
-                try:
-                    gdb.execute(f"set ${var_name} = ({type_str}*) ({frame_addr} - {from_frame})")
-                    type_unknown = False
-                except Exception:
-                    type_unknown = True
-
-                if type_unknown:
-                    try:
-                        gdb.execute(f"set ${var_name} = ({frame_addr} - {from_frame})")
-                    except Exception:
-                        continue
+    def clear_variables(self):
+        self.variables.clear()
 
 
 #
@@ -249,10 +157,9 @@ class DecompilerCommand(gdb.Command):
             self.arg_parser.print_help()
             return
 
-        # Check if GDB is running before executing commands
-        if not is_alive():
+        if args.command == "connect" and not is_alive():
             warn("No debugging session active")
-            print("\nThe 'decompiler' command requires an active debugging session.")
+            print("\nThe 'decompiler connect' command requires an active debugging session.")
             print("Start debugging with 'run', 'start', or attach to a process first.")
             print("\nFor usage information, run: decompiler --help")
             return
@@ -272,15 +179,14 @@ class DecompilerCommand(gdb.Command):
             'command', type=str, choices=commands, help="""
             Commands:
             [connect]: connects a decompiler by name, with optional host, port, and base address.
-            [disconnect]: disconnects a decompiler by name, destroyed decompilation panel.
+            [disconnect]: disconnects the current decompiler and removes its panel.
             [info]: lists useful info about connected decompilers
             """
         )
         parser.add_argument(
             'decompiler_name', type=str, nargs="?", help="""
             The name of the decompiler, which can be anything you like. It's suggested
-            to use sematic and numeric names like: 'ida2' or 'ghidra1'. Optional when doing 
-            the info command.
+            to use names like 'ida2' or 'ghidra1'. Required only for connect.
             """
         )
         parser.add_argument(
@@ -293,7 +199,7 @@ class DecompilerCommand(gdb.Command):
             '--base-addr-start', type=lambda x: int(x,0)
         )
         parser.add_argument(
-            '--base-addr-end', type=lambda x: int(x,0)
+            '--base-addr-end', type=lambda x: int(x,0), help="Exclusive end of the mapped address range"
         )
 
         return parser
@@ -309,20 +215,22 @@ class DecompilerCommand(gdb.Command):
             err("You must provide a decompiler name when using this command!")
             return
 
-        if (args.base_addr_start is not None and args.base_addr_end is None) or (args.base_addr_end is not None and args.base_addr_start is None):
+        start, end = args.base_addr_start, args.base_addr_end
+        if (start is None) != (end is None):
             err("You must use --base-addr-start and --base-addr-end together")
             return
-        elif args.base_addr_start is not None and args.base_addr_end is not None:
-            if args.base_addr_start > args.base_addr_end:
-                err("Your provided base-addr-start must be smaller than your base-addr-end")
-                return
+        if start is not None and not 0 <= start < end:
+            err("Expected 0 <= base-addr-start < base-addr-end")
+            return
 
-            self.gdb_client.base_addr_start = args.base_addr_start
-            self.gdb_client.base_addr_end = args.base_addr_end
-            self.gdb_client.base_manually_set = True
-
-        self.gdb_client.name = args.decompiler_name
-        connected = self.decompiler.connect(name=args.decompiler_name, host=args.host, port=args.port)
+        try:
+            connected = self.decompiler.connect(
+                name=args.decompiler_name, host=args.host, port=args.port,
+                base_addr_start=start, base_addr_end=end,
+            )
+        except Exception as e:
+            err(f"Failed to connect to decompiler: {e}")
+            return
         if not connected:
             err("Failed to connect to decompiler!")
             return
@@ -330,14 +238,15 @@ class DecompilerCommand(gdb.Command):
         info("Connected to decompiler!")
 
     def _handle_disconnect(self, args):
-        if not args.decompiler_name:
-            err("You must provide a decompiler name when using this command!")
-            return
-
         self.decompiler.disconnect()
         info("Disconnected decompiler!")
 
     def _handle_info(self, args):
+        if self.decompiler.connected and is_alive():
+            try:
+                self.gdb_client.ensure_target()
+            except Exception as e:
+                warn(str(e))
         info("Decompiler Info:")
         print(textwrap.dedent(
             f"""\
@@ -360,9 +269,10 @@ class GDBClient:
         self.base_manually_set = False
         self.base_addr_start = None
         self.base_addr_end = None
-
-    def __del__(self):
-        del self.cmd_interface
+        self._target = None
+        self._connected_filename = None
+        self._pane_registered = False
+        self._target_events = []
 
     def register_decompiler_context_pane(self, decompiler_name):
         gdb.events.stop.connect(self.dec_pane.display_pane_and_title)
@@ -382,14 +292,67 @@ class GDBClient:
     # Event Handlers
     #
 
-    def on_decompiler_connected(self, decompiler_name):
-        if self.base_addr_start is None:
-            self.base_addr_start = self.find_text_segment_base_addr(is_remote=is_remote_debug())
-        self.dec_client.update_symbols()
-        self.register_decompiler_context_pane(decompiler_name)
-
-    def on_decompiler_disconnected(self, decompiler_name):
-        self.deregister_decompiler_context_pane(decompiler_name)
-        self.name = None
+    def _reset_target(self):
+        self._target = None
         self.base_addr_start = None
         self.base_addr_end = None
+        self.base_manually_set = False
+        clear_runtime_caches()
+        self.dec_client._clear_loaded_state()
+        self.dec_pane.ready_to_display = False
+
+    def _target_gone(self, event):
+        if self._target is None:
+            return
+        inferior, _, _, progspace, _, _ = self._target
+        if getattr(event, "inferior", inferior) != inferior or getattr(event, "progspace", progspace) != progspace:
+            return
+        if self.base_manually_set:
+            # A shared library may move or be absent on the next run.
+            self.dec_client.disconnect()
+        else:
+            self._reset_target()
+
+    def ensure_target(self):
+        inferior = gdb.selected_inferior()
+        progspace = gdb.current_progspace()
+        target = (inferior, inferior.pid, inferior.connection_num, progspace,
+                  progspace.filename, inferior.architecture().name())
+        if target == self._target:
+            return
+        # A restarted executable can be rebased; a different binary or an
+        # explicit library mapping requires the user to choose the server again.
+        if progspace.filename != self._connected_filename or (self._target and self.base_manually_set):
+            self.dec_client.disconnect()
+            raise RuntimeError("Target changed; reconnect with the new mapping")
+        if self._target is not None:
+            self._reset_target()
+        if not inferior.pid:
+            raise RuntimeError("No debugging session active")
+        if not self.base_manually_set:
+            self.base_addr_start = self.find_text_segment_base_addr(is_remote=is_remote_debug())
+        self._target = target
+
+    def on_decompiler_connected(self, decompiler_name):
+        self.name = decompiler_name
+        self._connected_filename = gdb.current_progspace().filename
+        self.dec_client.update_symbols()
+        if not self._pane_registered:
+            self.register_decompiler_context_pane(decompiler_name)
+            self._pane_registered = True
+            for event in (gdb.events.exited, gdb.events.clear_objfiles):
+                event.connect(self._target_gone)
+                self._target_events.append(event)
+
+    def on_decompiler_disconnected(self, decompiler_name):
+        self.name = None
+        self._connected_filename = None
+        for event in self._target_events:
+            event.disconnect(self._target_gone)
+        self._target_events.clear()
+        try:
+            if self._pane_registered:
+                self._pane_registered = False
+                self.deregister_decompiler_context_pane(decompiler_name)
+        finally:
+            self._reset_target()

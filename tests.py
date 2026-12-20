@@ -112,6 +112,9 @@ class _DecompilerTestBase(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
+        if cls.server_thread is not None:
+            cls.server.stop()
+            cls.server_thread.join(timeout=2)
         if cls.deci is not None:
             try:
                 cls.deci.shutdown()
@@ -135,7 +138,7 @@ class _DecompilerTestBase(unittest.TestCase):
 
         try:
             result = subprocess.run(
-                ["gdb", "-batch", "-x", script_path, str(self.BINARY_PATH)],
+                ["gdb", "-nx", "-batch", "-x", script_path, str(self.BINARY_PATH)],
                 capture_output=True,
                 text=True,
                 timeout=timeout,
@@ -369,30 +372,32 @@ class TestGDBIntegrationGhidra(_DecompilerTestBase):
 
     def test_cache_invalidation(self):
         proxy = xmlrpc.client.ServerProxy(f"http://localhost:{self.port}")
-        cache = self.server.cache
-
-        proxy.decompile(FAUXWARE_MAIN_ADDR)
-        main_internal = self.server.rebase_addr(FAUXWARE_MAIN_ADDR)
-
-        self.assertIsNotNone(cache.get_decompilation(main_internal))
-
-        cache.invalidate_function(main_internal)
-        self.assertIsNone(cache.get_decompilation(main_internal))
-        self.assertIsNone(cache._function_headers)
-
+        symbols = proxy.symbol_changes("")
+        token = symbols["token"]
+        main = self.server.rebase_addr(FAUXWARE_MAIN_ADDR)
         result = proxy.decompile(FAUXWARE_MAIN_ADDR)
-        self.assertIsNotNone(result.get("decompilation"))
+        self.assertTrue(result["decompilation"])
+        self.assertIn(main, self.server.cache.code)
 
-        cache.invalidate_all()
-        self.assertIsNone(cache.get_decompilation(main_internal))
-        self.assertIsNone(cache._function_headers)
-        self.assertIsNone(cache._global_vars)
-        self.assertIsNone(cache._structs)
+        self.server.invalidate_code()
+        self.assertNotIn(main, self.server.cache.code)
+        self.assertIsNone(proxy.symbol_changes(token))
+        self.assertEqual(proxy.decompile(FAUXWARE_MAIN_ADDR), result)
+        self.assertIn(main, self.server.cache.code)
+
+        self.server.invalidate()
+        self.assertNotIn(main, self.server.cache.code)
+        self.assertIsNone(self.server.cache.headers)
+        self.assertIsNone(self.server.cache.globals)
+        self.assertIsNone(self.server.cache.structs)
+        refreshed = proxy.symbol_changes(token)
+        self.assertNotEqual(refreshed["token"], token)
+        self.assertEqual(refreshed["function_headers"][str(main)]["name"], "main")
 
     def test_stepping_reuses_cached_function(self):
         """Stepping through a decompiled function must not decompile it again."""
         proxy = xmlrpc.client.ServerProxy(f"http://localhost:{self.port}")
-        self.server.cache.invalidate_all()
+        self.server.invalidate()
 
         calls = []
         orig_decompile = self.deci.decompile

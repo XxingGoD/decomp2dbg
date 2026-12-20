@@ -22,24 +22,18 @@ def _run_server(binary_path: str, decompiler: str, host: str, port: int):
     }
 
     force_decompiler = decompiler_map[decompiler]
-    tmpdir = tempfile.mkdtemp(prefix="d2d_server_")
-
     print(f"[*] Starting headless {decompiler} server for {binary_path} on {host}:{port}...")
-    deci = DecompilerInterface.discover(
-        force_decompiler=force_decompiler,
-        headless=True,
-        binary_path=binary_path,
-        project_location=tmpdir,
-        project_name="d2d_server",
-    )
-
-    server = DecLibDecompilerServer(deci=deci, host=host, port=port)
-    try:
-        server.start_xmlrpc_server()
-    except KeyboardInterrupt:
-        print("\n[*] Shutting down server...")
-    finally:
-        deci.shutdown()
+    with tempfile.TemporaryDirectory(prefix="d2d_server_") as tmpdir:
+        deci = DecompilerInterface.discover(
+            force_decompiler=force_decompiler, headless=True, binary_path=binary_path,
+            project_dir=tmpdir, project_name="d2d_server",
+        )
+        try:
+            DecLibDecompilerServer(deci=deci, host=host, port=port).start_xmlrpc_server()
+        except KeyboardInterrupt:
+            print("\n[*] Shutting down server...")
+        finally:
+            deci.shutdown()
 
 
 def main():
